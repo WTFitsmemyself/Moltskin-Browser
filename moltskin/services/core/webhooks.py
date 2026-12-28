@@ -14,6 +14,7 @@ import base64
 import hashlib
 import hmac
 import json
+import socket
 import time
 from typing import Any
 import urllib.error
@@ -21,6 +22,13 @@ from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit, urlunsplit
 import urllib.request
 
 from . import db
+
+# 复用动态代理刷新 URL 的内网拦截名单：同为“用户填写的出站 URL”，共用一套 SSRF 判定。
+from .proxy_checker import (
+    _REFRESH_BLOCKED_HOSTS as _BLOCKED_WEBHOOK_HOSTS,
+    _REFRESH_BLOCKED_SUFFIXES as _BLOCKED_WEBHOOK_SUFFIXES,
+    _is_blocked_refresh_ip,
+)
 
 _IM_BOT_DOMAINS = (
     "feishu.cn",
@@ -144,11 +152,44 @@ def build_webhook_request(
     }
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Webhook 接收方必须直达：跟随重定向会让“用户填写的公网地址”变成任意内网地址。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001 - urllib signature
+        raise urllib.error.HTTPError(req.full_url, code, f"webhook redirect refused ({code})", headers, fp)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _webhook_target_error(url: str) -> str | None:
+    """Return why `url` must not be posted to, or None when it is a public http(s) endpoint."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return "Webhook URL 缺少有效的主机名"
+    if host in _BLOCKED_WEBHOOK_HOSTS or any(host.endswith(sfx) for sfx in _BLOCKED_WEBHOOK_SUFFIXES):
+        return "Webhook URL 不允许指向本机或内网域名"
+    port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    try:
+        addresses = {str(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+    except socket.gaierror:
+        # 解析失败交给 urllib 报原本的网络错误，此处不改变失败原因。
+        return None
+    for address in addresses:
+        if _is_blocked_refresh_ip(address):
+            return f"Webhook URL 解析到了非公网地址（{address}），已安全拦截"
+    return None
+
+
 def post_webhook_json(target_url: str, payload: dict[str, Any], *, timeout: float = 5.0) -> tuple[bool, str]:
     """POST JSON payload and inspect IM platform `errcode` / `code` fields so soft rejections aren't masked."""
     url = (target_url or "").strip()
     if not url.startswith(("http://", "https://")):
         return False, "Webhook URL 须以 http:// 或 https:// 开头"
+    target_error = _webhook_target_error(url)
+    if target_error:
+        return False, target_error
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -157,9 +198,13 @@ def post_webhook_json(target_url: str, payload: dict[str, Any], *, timeout: floa
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OPENER.open(req, timeout=timeout) as resp:
             code = int(getattr(resp, "status", 200) or 200)
             raw_resp = resp.read(4096).decode("utf-8", errors="replace").strip()
+    except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            return False, f"Webhook 返回重定向（HTTP {exc.code}），已拒绝跟随"
+        return False, str(exc)[:160]
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         return False, str(exc)[:160]
 
